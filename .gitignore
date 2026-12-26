@@ -1,0 +1,6 @@
+build/
+screenshots/
+.DS_Store
+*.o
+*.mp4
+*.zip
