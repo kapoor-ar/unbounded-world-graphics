@@ -5,8 +5,10 @@
 
 struct Renderer {
     int width = 1024, height = 768;
+    const int SHADOW_SIZE = 2048;
 
-    GLuint gbufferProg = 0, lightingProg = 0;
+    GLuint shadowProg = 0, gbufferProg = 0, lightingProg = 0;
+    GLuint shadowFBO = 0, shadowMap = 0;
     GLuint gBufferFBO = 0, gPosTex = 0, gNormTex = 0, gAlbedoTex = 0, gWorldTex = 0, gDepthRBO = 0;
     GLuint quadVAO = 0, quadVBO = 0;
 
@@ -54,9 +56,27 @@ struct Renderer {
         height = h;
         createQuad();
 
+        shadowProg   = LoadShadersFromFile("../project/shader/shadow.vert",  "../project/shader/shadow.frag");
         gbufferProg  = LoadShadersFromFile("../project/shader/gbuffer.vert", "../project/shader/gbuffer.frag");
         lightingProg = LoadShadersFromFile("../project/shader/quad.vert",    "../project/shader/lighting.frag");
 
+        // 1. Shadow Map FBO
+        glGenFramebuffers(1, &shadowFBO);
+        glGenTextures(1, &shadowMap);
+        glBindTexture(GL_TEXTURE_2D, shadowMap);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT, SHADOW_SIZE, SHADOW_SIZE, 0, GL_DEPTH_COMPONENT, GL_FLOAT, nullptr);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_BORDER);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_BORDER);
+        float borderCol[] = { 1.0f, 1.0f, 1.0f, 1.0f };
+        glTexParameterfv(GL_TEXTURE_2D, GL_TEXTURE_BORDER_COLOR, borderCol);
+        glBindFramebuffer(GL_FRAMEBUFFER, shadowFBO);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, shadowMap, 0);
+        glDrawBuffer(GL_NONE);
+        glReadBuffer(GL_NONE);
+
+        // 2. G-Buffer FBO
         glGenFramebuffers(1, &gBufferFBO);
         glBindFramebuffer(GL_FRAMEBUFFER, gBufferFBO);
         gPosTex    = makeColorTex(width, height, GL_RGBA16F, GL_RGBA, GL_FLOAT);
@@ -135,7 +155,21 @@ struct Renderer {
                 const glm::vec3& lightDir, const glm::vec3& lightColor,
                 int fbWidth, int fbHeight) {
 
+        // Pass 1: Camera-Following Directional Shadow Map
+        glm::vec3 snapCenter(std::floor(camPos.x), 0.0f, std::floor(camPos.z));
+        glm::mat4 lightView = glm::lookAt(snapCenter + lightDir * 55.0f, snapCenter, glm::vec3(0, 1, 0));
+        glm::mat4 lightProj = glm::ortho(-42.0f, 42.0f, -42.0f, 42.0f, 2.0f, 140.0f);
+        glm::mat4 lightSpace = lightProj * lightView;
+
         glEnable(GL_DEPTH_TEST);
+        glBindFramebuffer(GL_FRAMEBUFFER, shadowFBO);
+        glViewport(0, 0, SHADOW_SIZE, SHADOW_SIZE);
+        glClear(GL_DEPTH_BUFFER_BIT);
+        glUseProgram(shadowProg);
+        glUniformMatrix4fv(glGetUniformLocation(shadowProg, "uLightSpaceMatrix"), 1, GL_FALSE, glm::value_ptr(lightSpace));
+        drawWorldGeometry(world, shadowProg, true);
+
+        // Pass 2: G-Buffer
         glBindFramebuffer(GL_FRAMEBUFFER, gBufferFBO);
         glViewport(0, 0, width, height);
         glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
@@ -145,6 +179,7 @@ struct Renderer {
         glUniformMatrix4fv(glGetUniformLocation(gbufferProg, "uProjection"), 1, GL_FALSE, glm::value_ptr(proj));
         drawWorldGeometry(world, gbufferProg, false);
 
+        // Pass 3: Deferred Lighting + Shadows
         glDisable(GL_DEPTH_TEST);
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
         glViewport(0, 0, fbWidth, fbHeight);
@@ -155,13 +190,16 @@ struct Renderer {
         glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, gNormTex);
         glActiveTexture(GL_TEXTURE2); glBindTexture(GL_TEXTURE_2D, gAlbedoTex);
         glActiveTexture(GL_TEXTURE3); glBindTexture(GL_TEXTURE_2D, gWorldTex);
+        glActiveTexture(GL_TEXTURE4); glBindTexture(GL_TEXTURE_2D, shadowMap);
         glUniform1i(glGetUniformLocation(lightingProg, "gPosition"), 0);
         glUniform1i(glGetUniformLocation(lightingProg, "gNormal"), 1);
         glUniform1i(glGetUniformLocation(lightingProg, "gAlbedoEmissive"), 2);
         glUniform1i(glGetUniformLocation(lightingProg, "gWorldPos"), 3);
+        glUniform1i(glGetUniformLocation(lightingProg, "shadowMap"), 4);
 
         glm::mat4 invView = glm::inverse(view);
         glm::mat4 invProj = glm::inverse(proj);
+        glUniformMatrix4fv(glGetUniformLocation(lightingProg, "uLightSpaceMatrix"), 1, GL_FALSE, glm::value_ptr(lightSpace));
         glUniformMatrix4fv(glGetUniformLocation(lightingProg, "uInvView"), 1, GL_FALSE, glm::value_ptr(invView));
         glUniformMatrix4fv(glGetUniformLocation(lightingProg, "uInvProj"), 1, GL_FALSE, glm::value_ptr(invProj));
         glUniform3fv(glGetUniformLocation(lightingProg, "uLightDir"), 1, glm::value_ptr(lightDir));
