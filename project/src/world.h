@@ -24,22 +24,21 @@ struct MeshBuffers {
 
     void createCube() {
         float v[] = {
-            // Front (+Z)
             -0.5f,-0.5f, 0.5f,  0, 0, 1,  0,0,   0.5f,-0.5f, 0.5f,  0, 0, 1,  1,0,
              0.5f, 0.5f, 0.5f,  0, 0, 1,  1,1,  -0.5f, 0.5f, 0.5f,  0, 0, 1,  0,1,
-            // Back (-Z)
+
              0.5f,-0.5f,-0.5f,  0, 0,-1,  0,0,  -0.5f,-0.5f,-0.5f,  0, 0,-1,  1,0,
             -0.5f, 0.5f,-0.5f,  0, 0,-1,  1,1,   0.5f, 0.5f,-0.5f,  0, 0,-1,  0,1,
-            // Left (-X)
+
             -0.5f,-0.5f,-0.5f, -1, 0, 0,  0,0,  -0.5f,-0.5f, 0.5f, -1, 0, 0,  1,0,
             -0.5f, 0.5f, 0.5f, -1, 0, 0,  1,1,  -0.5f, 0.5f,-0.5f, -1, 0, 0,  0,1,
-            // Right (+X)
+
              0.5f,-0.5f, 0.5f,  1, 0, 0,  0,0,   0.5f,-0.5f,-0.5f,  1, 0, 0,  1,0,
              0.5f, 0.5f,-0.5f,  1, 0, 0,  1,1,   0.5f, 0.5f, 0.5f,  1, 0, 0,  0,1,
-            // Top (+Y)
+
             -0.5f, 0.5f, 0.5f,  0, 1, 0,  0,0,   0.5f, 0.5f, 0.5f,  0, 1, 0,  1,0,
              0.5f, 0.5f,-0.5f,  0, 1, 0,  1,1,  -0.5f, 0.5f,-0.5f,  0, 1, 0,  0,1,
-            // Bottom (-Y)
+
             -0.5f,-0.5f,-0.5f,  0,-1, 0,  0,0,   0.5f,-0.5f,-0.5f,  0,-1, 0,  1,0,
              0.5f,-0.5f, 0.5f,  0,-1, 0,  1,1,  -0.5f,-0.5f, 0.5f,  0,-1, 0,  0,1
         };
@@ -434,6 +433,11 @@ struct WorldObject {
     float reflective = 0.0f;
     int textureType = -1;
     glm::vec2 uvScale = glm::vec2(1.0f);
+    bool isAnimatedOrb = false;
+    float orbitRadius = 0.0f;
+    float orbitSpeed = 0.0f;
+    float orbitPhase = 0.0f;
+    glm::vec3 orbitCenter = glm::vec3(0.0f);
 };
 
 struct Chunk {
@@ -445,9 +449,11 @@ struct Chunk {
 
 struct InfiniteWorld {
     static constexpr float CHUNK_SIZE = 24.0f;
+    static constexpr int VIEW_RADIUS = 3;
 
-    Chunk centralPlaza;
+    std::unordered_map<int64_t, Chunk> chunks;
     std::vector<Chunk*> activeChunks;
+    int lastCamCX = 999999, lastCamCZ = 999999;
 
     MeshBuffers cubeMesh;
     MeshBuffers sphereMesh;
@@ -455,25 +461,39 @@ struct InfiniteWorld {
     GLuint facadeTex = 0;
     SkinnedBot bot;
 
+    static int64_t makeKey(int cx, int cz) {
+        return (static_cast<int64_t>(cx) << 32) ^ (static_cast<uint32_t>(cz));
+    }
+
+    static float hash01(int x, int z, int salt) {
+        uint32_t h = (uint32_t)(x * 374761393 + z * 668265263 + salt * 1442695041);
+        h = (h ^ (h >> 13)) * 1274126177u;
+        return float((h ^ (h >> 16)) & 0x00FFFFFFu) / float(0x01000000u);
+    }
+
     void initialize() {
         cubeMesh.createCube();
         sphereMesh.createSphere();
         groundTex = createProceduralTexture(0);
         facadeTex = createProceduralTexture(1);
         bot.initialize("../project/model/bot/bot.gltf");
+    }
 
-        // Day 1: Single static plaza chunk at (0, 0)
-        centralPlaza.cx = 0;
-        centralPlaza.cz = 0;
+    Chunk generateChunk(int cx, int cz) {
+        Chunk chunk;
+        chunk.cx = cx;
+        chunk.cz = cz;
+        float ox = cx * CHUNK_SIZE;
+        float oz = cz * CHUNK_SIZE;
 
         WorldObject ground;
         ground.shape = WorldObject::BOX;
-        ground.center = glm::vec3(0.0f, -0.5f, 0.0f);
+        ground.center = glm::vec3(ox, -0.5f, oz);
         ground.size = glm::vec3(CHUNK_SIZE, 1.0f, CHUNK_SIZE);
         ground.color = glm::vec3(0.75f, 0.78f, 0.84f);
         ground.textureType = 0;
         ground.uvScale = glm::vec2(4.0f, 4.0f);
-        centralPlaza.objects.push_back(ground);
+        chunk.objects.push_back(ground);
 
         const glm::vec2 offsets[4] = {
             {-7.8f, -7.8f}, {7.8f, -7.8f}, {-7.8f, 7.8f}, {7.8f, 7.8f}
@@ -484,41 +504,110 @@ struct InfiniteWorld {
             glm::vec3(0.76f, 0.78f, 0.82f),
             glm::vec3(0.86f, 0.74f, 0.48f)
         };
-        const float heights[4] = { 12.0f, 16.5f, 10.0f, 14.0f };
 
         for (int i = 0; i < 4; ++i) {
+            float rH = hash01(cx, cz, 10 + i);
+            float rW = hash01(cx, cz, 20 + i);
+            float rC = hash01(cx, cz, 30 + i);
+            float w = 4.2f + rW * 2.8f;
+            float d = 4.2f + hash01(cx, cz, 40 + i) * 2.8f;
+            float h = 6.5f + rH * 15.0f;
+
             WorldObject b;
             b.shape = WorldObject::BOX;
-            b.center = glm::vec3(offsets[i].x, heights[i] * 0.5f, offsets[i].y);
-            b.size = glm::vec3(5.2f, heights[i], 5.2f);
-            b.color = palette[i];
+            b.center = glm::vec3(ox + offsets[i].x, h * 0.5f, oz + offsets[i].y);
+            b.size = glm::vec3(w, h, d);
+            b.color = palette[int(rC * 4.0f) % 4];
             b.textureType = 1;
-            b.uvScale = glm::vec2(1.0f, heights[i] / 6.0f);
-            centralPlaza.objects.push_back(b);
+            b.uvScale = glm::vec2(1.0f, h / 6.0f);
+            chunk.objects.push_back(b);
+
+            if (hash01(cx, cz, 50 + i) > 0.35f) {
+                WorldObject beacon;
+                beacon.shape = WorldObject::BOX;
+                beacon.center = glm::vec3(b.center.x, h + 0.35f, b.center.z);
+                beacon.size = glm::vec3(w * 0.55f, 0.7f, d * 0.55f);
+                beacon.color = (i % 2 == 0) ? glm::vec3(0.35f, 0.90f, 1.0f) : glm::vec3(1.0f, 0.55f, 0.25f);
+                beacon.emissive = 2.6f;
+                chunk.objects.push_back(beacon);
+            }
         }
 
-        WorldObject ped;
-        ped.shape = WorldObject::BOX;
-        ped.center = glm::vec3(0.0f, 0.6f, 0.0f);
-        ped.size = glm::vec3(2.8f, 1.2f, 2.8f);
-        ped.color = glm::vec3(0.28f, 0.31f, 0.38f);
-        centralPlaza.objects.push_back(ped);
+        bool isPlaza = ((cx + cz) % 2 == 0);
+        if (isPlaza) {
+            WorldObject ped;
+            ped.shape = WorldObject::BOX;
+            ped.center = glm::vec3(ox, 0.6f, oz);
+            ped.size = glm::vec3(2.8f, 1.2f, 2.8f);
+            ped.color = glm::vec3(0.28f, 0.31f, 0.38f);
+            chunk.objects.push_back(ped);
 
-        WorldObject orb;
-        orb.shape = WorldObject::SPHERE;
-        orb.center = glm::vec3(0.0f, 2.55f, 0.0f);
-        orb.size = glm::vec3(1.35f);
-        orb.color = glm::vec3(0.95f, 0.97f, 1.0f);
-        orb.reflective = 1.0f;
-        centralPlaza.objects.push_back(orb);
+            WorldObject mirrorOrb;
+            mirrorOrb.shape = WorldObject::SPHERE;
+            mirrorOrb.center = glm::vec3(ox, 2.55f, oz);
+            mirrorOrb.size = glm::vec3(1.35f);
+            mirrorOrb.color = glm::vec3(0.95f, 0.97f, 1.0f);
+            mirrorOrb.reflective = 1.0f;
+            chunk.objects.push_back(mirrorOrb);
 
-        centralPlaza.hasRunner = true;
-        centralPlaza.runnerOrigin = glm::vec3(0.0f, 0.0f, 4.8f);
-        activeChunks.push_back(&centralPlaza);
+            WorldObject kineticOrb;
+            kineticOrb.shape = WorldObject::SPHERE;
+            kineticOrb.size = glm::vec3(0.45f);
+            kineticOrb.color = (std::abs(cx) % 2 == 0) ? glm::vec3(1.0f, 0.45f, 0.2f) : glm::vec3(0.25f, 0.95f, 0.85f);
+            kineticOrb.emissive = 3.2f;
+            kineticOrb.isAnimatedOrb = true;
+            kineticOrb.orbitCenter = glm::vec3(ox, 3.6f, oz);
+            kineticOrb.orbitRadius = 3.4f;
+            kineticOrb.orbitSpeed = 1.1f + hash01(cx, cz, 99) * 0.7f;
+            kineticOrb.orbitPhase = hash01(cx, cz, 77) * 6.283f;
+            kineticOrb.center = kineticOrb.orbitCenter + glm::vec3(kineticOrb.orbitRadius, 0.0f, 0.0f);
+            chunk.objects.push_back(kineticOrb);
+        }
+
+        if ((std::abs(cx) % 2 == 0) && (std::abs(cz) % 2 == 0)) {
+            chunk.hasRunner = true;
+            chunk.runnerOrigin = glm::vec3(ox, 0.0f, oz + 4.8f);
+        }
+
+        return chunk;
     }
 
     void update(const glm::vec3& cameraPos, float animTime) {
-        (void)cameraPos;
+        int camCX = static_cast<int>(std::floor((cameraPos.x + CHUNK_SIZE * 0.5f) / CHUNK_SIZE));
+        int camCZ = static_cast<int>(std::floor((cameraPos.z + CHUNK_SIZE * 0.5f) / CHUNK_SIZE));
+
+        if (camCX != lastCamCX || camCZ != lastCamCZ) {
+            lastCamCX = camCX;
+            lastCamCZ = camCZ;
+            activeChunks.clear();
+
+            for (int dz = -VIEW_RADIUS; dz <= VIEW_RADIUS; ++dz) {
+                for (int dx = -VIEW_RADIUS; dx <= VIEW_RADIUS; ++dx) {
+                    int cx = camCX + dx;
+                    int cz = camCZ + dz;
+                    int64_t key = makeKey(cx, cz);
+                    auto it = chunks.find(key);
+                    if (it == chunks.end()) {
+                        it = chunks.emplace(key, generateChunk(cx, cz)).first;
+                    }
+                    activeChunks.push_back(&it->second);
+                }
+            }
+        }
+
+        for (Chunk* ch : activeChunks) {
+            for (auto& obj : ch->objects) {
+                if (obj.isAnimatedOrb) {
+                    float a = animTime * obj.orbitSpeed + obj.orbitPhase;
+                    obj.center = obj.orbitCenter + glm::vec3(
+                        std::cos(a) * obj.orbitRadius,
+                        std::sin(a * 2.0f) * 0.55f,
+                        std::sin(a) * obj.orbitRadius
+                    );
+                }
+            }
+        }
+
         bot.update(animTime);
     }
 };
