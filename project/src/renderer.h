@@ -51,6 +51,7 @@ struct Renderer {
         std::uniform_real_distribution<float> randF(0.0f, 1.0f);
         std::default_random_engine gen(42);
 
+        // Bias samples closer to the origin with accelerating interpolation
         ssaoKernel.clear();
         for (int i = 0; i < 32; ++i) {
             glm::vec3 s(randF(gen) * 2.0f - 1.0f, randF(gen) * 2.0f - 1.0f, randF(gen));
@@ -222,6 +223,7 @@ struct Renderer {
     void render(const InfiniteWorld& world,
                 const glm::mat4& view, const glm::mat4& proj, const glm::vec3& camPos,
                 const glm::vec3& lightDir, const glm::vec3& lightColor,
+                bool enableSSAO, bool enableBloom,
                 int fbWidth, int fbHeight) {
 
         // Camera-following directional shadow pass
@@ -251,30 +253,32 @@ struct Renderer {
         glDisable(GL_DEPTH_TEST);
 
         // SSAO hemisphere sampling and blur passes
-        glBindFramebuffer(GL_FRAMEBUFFER, ssaoFBO);
-        glViewport(0, 0, width, height);
-        glClear(GL_COLOR_BUFFER_BIT);
-        glUseProgram(ssaoProg);
-        glUniform3fv(glGetUniformLocation(ssaoProg, "samples"), 32, glm::value_ptr(ssaoKernel[0]));
-        glUniformMatrix4fv(glGetUniformLocation(ssaoProg, "projection"), 1, GL_FALSE, glm::value_ptr(proj));
-        glUniform2f(glGetUniformLocation(ssaoProg, "noiseScale"), width / 4.0f, height / 4.0f);
-        glUniform1f(glGetUniformLocation(ssaoProg, "radius"), 1.6f);
-        glUniform1f(glGetUniformLocation(ssaoProg, "bias"), 0.04f);
+        if (enableSSAO) {
+            glBindFramebuffer(GL_FRAMEBUFFER, ssaoFBO);
+            glViewport(0, 0, width, height);
+            glClear(GL_COLOR_BUFFER_BIT);
+            glUseProgram(ssaoProg);
+            glUniform3fv(glGetUniformLocation(ssaoProg, "samples"), 32, glm::value_ptr(ssaoKernel[0]));
+            glUniformMatrix4fv(glGetUniformLocation(ssaoProg, "projection"), 1, GL_FALSE, glm::value_ptr(proj));
+            glUniform2f(glGetUniformLocation(ssaoProg, "noiseScale"), width / 4.0f, height / 4.0f);
+            glUniform1f(glGetUniformLocation(ssaoProg, "radius"), 1.6f);
+            glUniform1f(glGetUniformLocation(ssaoProg, "bias"), 0.04f);
 
-        glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, gPosTex);
-        glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, gNormTex);
-        glActiveTexture(GL_TEXTURE2); glBindTexture(GL_TEXTURE_2D, noiseTex);
-        glUniform1i(glGetUniformLocation(ssaoProg, "gPosition"), 0);
-        glUniform1i(glGetUniformLocation(ssaoProg, "gNormal"), 1);
-        glUniform1i(glGetUniformLocation(ssaoProg, "texNoise"), 2);
-        drawQuad();
+            glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, gPosTex);
+            glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, gNormTex);
+            glActiveTexture(GL_TEXTURE2); glBindTexture(GL_TEXTURE_2D, noiseTex);
+            glUniform1i(glGetUniformLocation(ssaoProg, "gPosition"), 0);
+            glUniform1i(glGetUniformLocation(ssaoProg, "gNormal"), 1);
+            glUniform1i(glGetUniformLocation(ssaoProg, "texNoise"), 2);
+            drawQuad();
 
-        glBindFramebuffer(GL_FRAMEBUFFER, ssaoBlurFBO);
-        glClear(GL_COLOR_BUFFER_BIT);
-        glUseProgram(ssaoBlurProg);
-        glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, ssaoColorTex);
-        glUniform1i(glGetUniformLocation(ssaoBlurProg, "ssaoInput"), 0);
-        drawQuad();
+            glBindFramebuffer(GL_FRAMEBUFFER, ssaoBlurFBO);
+            glClear(GL_COLOR_BUFFER_BIT);
+            glUseProgram(ssaoBlurProg);
+            glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, ssaoColorTex);
+            glUniform1i(glGetUniformLocation(ssaoBlurProg, "ssaoInput"), 0);
+            drawQuad();
+        }
 
         // Deferred HDR lighting and bright-pass extraction
         glBindFramebuffer(GL_FRAMEBUFFER, hdrFBO);
@@ -303,25 +307,27 @@ struct Renderer {
         glUniform3fv(glGetUniformLocation(lightingProg, "uLightDir"), 1, glm::value_ptr(lightDir));
         glUniform3fv(glGetUniformLocation(lightingProg, "uLightColor"), 1, glm::value_ptr(lightColor));
         glUniform3fv(glGetUniformLocation(lightingProg, "uCameraPos"), 1, glm::value_ptr(camPos));
-        glUniform1i(glGetUniformLocation(lightingProg, "uEnableSSAO"), 1);
+        glUniform1i(glGetUniformLocation(lightingProg, "uEnableSSAO"), enableSSAO ? 1 : 0);
         glUniform1f(glGetUniformLocation(lightingProg, "uBloomThreshold"), 1.05f);
         drawQuad();
 
         // Separable Gaussian blur across ping-pong targets
-        bool horizontal = true;
         int lastWritten = 0;
-        glUseProgram(blurProg);
-        glViewport(0, 0, width / 2, height / 2);
-        for (int i = 0; i < 8; ++i) {
-            int writeIdx = horizontal ? 1 : 0;
-            glBindFramebuffer(GL_FRAMEBUFFER, pingpongFBO[writeIdx]);
-            glUniform1i(glGetUniformLocation(blurProg, "horizontal"), horizontal ? 1 : 0);
-            glActiveTexture(GL_TEXTURE0);
-            glBindTexture(GL_TEXTURE_2D, i == 0 ? hdrBrightTex : pingpongTex[lastWritten]);
-            glUniform1i(glGetUniformLocation(blurProg, "image"), 0);
-            drawQuad();
-            lastWritten = writeIdx;
-            horizontal = !horizontal;
+        if (enableBloom) {
+            bool horizontal = true;
+            glUseProgram(blurProg);
+            glViewport(0, 0, width / 2, height / 2);
+            for (int i = 0; i < 8; ++i) {
+                int writeIdx = horizontal ? 1 : 0;
+                glBindFramebuffer(GL_FRAMEBUFFER, pingpongFBO[writeIdx]);
+                glUniform1i(glGetUniformLocation(blurProg, "horizontal"), horizontal ? 1 : 0);
+                glActiveTexture(GL_TEXTURE0);
+                glBindTexture(GL_TEXTURE_2D, i == 0 ? hdrBrightTex : pingpongTex[lastWritten]);
+                glUniform1i(glGetUniformLocation(blurProg, "image"), 0);
+                drawQuad();
+                lastWritten = writeIdx;
+                horizontal = !horizontal;
+            }
         }
 
         // Composite bloom onto HDR buffer with exposure tone mapping
@@ -334,7 +340,7 @@ struct Renderer {
         glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, pingpongTex[lastWritten]);
         glUniform1i(glGetUniformLocation(compositeProg, "sceneTex"), 0);
         glUniform1i(glGetUniformLocation(compositeProg, "bloomTex"), 1);
-        glUniform1i(glGetUniformLocation(compositeProg, "uEnableBloom"), 1);
+        glUniform1i(glGetUniformLocation(compositeProg, "uEnableBloom"), enableBloom ? 1 : 0);
         glUniform1f(glGetUniformLocation(compositeProg, "uBloomStrength"), 0.55f);
         glUniform1f(glGetUniformLocation(compositeProg, "uExposure"), 1.15f);
         drawQuad();

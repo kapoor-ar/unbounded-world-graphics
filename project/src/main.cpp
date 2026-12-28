@@ -3,9 +3,6 @@
 #include <glm/glm.hpp>
 #include <glm/gtc/matrix_transform.hpp>
 
-
-#include <tiny_gltf.h>
-
 #include "world.h"
 #include "renderer.h"
 
@@ -26,11 +23,15 @@ static double lastMouseX = 0.0, lastMouseY = 0.0;
 
 static bool playAnimation = true;
 static float playbackSpeed = 1.5f;
+static bool enableSSAO = true;
+static bool enableBloom = true;
 
 static void keyCallback(GLFWwindow* window, int key, int scancode, int action, int mods) {
     if (action != GLFW_PRESS) return;
     if (key == GLFW_KEY_ESCAPE) glfwSetWindowShouldClose(window, GL_TRUE);
     if (key == GLFW_KEY_SPACE)  playAnimation = !playAnimation;
+    if (key == GLFW_KEY_O)      enableSSAO = !enableSSAO;
+    if (key == GLFW_KEY_B)      enableBloom = !enableBloom;
     if (key == GLFW_KEY_1)      playbackSpeed = std::max(0.5f, playbackSpeed - 0.5f);
     if (key == GLFW_KEY_2)      playbackSpeed = std::min(5.0f, playbackSpeed + 0.5f);
 }
@@ -87,6 +88,17 @@ int main() {
     float fpsTimer = 0.0f;
     unsigned long frames = 0;
 
+    std::cout << "\n=== Controls ===\n"
+              << "W/S or UP/DOWN     : Move Forward / Backward\n"
+              << "A/D                : Strafe Left / Right\n"
+              << "LEFT/RIGHT Arrows  : Turn Left / Right\n"
+              << "Q/E                : Move Down / Up\n"
+              << "Left-Mouse Drag    : Free Look\n"
+              << "O                  : Toggle SSAO\n"
+              << "B                  : Toggle Bloom\n"
+              << "SPACE              : Pause / Resume Animation\n"
+              << "1 / 2              : Decrease / Increase Animation Speed\n";
+
     while (!glfwWindowShouldClose(window)) {
         double now = glfwGetTime();
         float dt = float(now - lastTime);
@@ -125,7 +137,8 @@ int main() {
         glm::mat4 view = glm::lookAt(camPos, camPos + front, up);
         glm::mat4 proj = glm::perspective(glm::radians(FoV), aspect, 0.2f, 180.0f);
 
-        renderer.render(world, view, proj, camPos, lightDir, lightColor, fbW, fbH);
+        renderer.render(world, view, proj, camPos, lightDir, lightColor,
+                        enableSSAO, enableBloom, fbW, fbH);
 
         frames++;
         fpsTimer += dt;
@@ -135,7 +148,9 @@ int main() {
             fpsTimer = 0.0f;
             std::stringstream ss;
             ss << std::fixed << std::setprecision(1)
-               << "Tracing the Unbounded World | FPS: " << fps;
+               << "Tracing the Unbounded World | FPS: " << fps
+               << " | SSAO:" << (enableSSAO ? "ON" : "OFF")
+               << " | Bloom:" << (enableBloom ? "ON" : "OFF");
             glfwSetWindowTitle(window, ss.str().c_str());
         }
 
