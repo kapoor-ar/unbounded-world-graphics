@@ -8,6 +8,7 @@ uniform sampler2D gNormal;
 uniform sampler2D gAlbedoEmissive;
 uniform sampler2D gWorldPos;
 uniform sampler2D shadowMap;
+uniform sampler2D ssaoTex;
 
 uniform mat4 uLightSpaceMatrix;
 uniform mat4 uInvView;
@@ -15,6 +16,7 @@ uniform mat4 uInvProj;
 uniform vec3 uLightDir;
 uniform vec3 uLightColor;
 uniform vec3 uCameraPos;
+uniform int uEnableSSAO;
 
 vec3 evalSky(vec3 dir) {
     float t = clamp(dir.y, 0.0, 1.0);
@@ -38,7 +40,7 @@ float calcShadow(vec3 worldPos, vec3 worldNormal) {
 
     float bias = max(0.004 * (1.0 - dot(worldNormal, normalize(uLightDir))), 0.0008);
     float shadow = 0.0;
-    vec2 texelSize = 1.0 / textureSize(shadowMap, 0);
+    vec2 texelSize = 1.0 / vec2(textureSize(shadowMap, 0));
 
     for (int x = -1; x <= 1; ++x) {
         for (int y = -1; y <= 1; ++y) {
@@ -52,7 +54,6 @@ float calcShadow(vec3 worldPos, vec3 worldNormal) {
 void main() {
     vec4 normSample = texture(gNormal, vUV);
 
-    // Reconstruct world-space view ray for procedural sky & horizon fog
     vec4 clipPos = vec4(vUV * 2.0 - 1.0, 1.0, 1.0);
     vec4 viewRay = uInvProj * clipPos;
     viewRay /= viewRay.w;
@@ -70,6 +71,8 @@ void main() {
         vec3 worldPos = wpRefl.xyz;
         float reflective = wpRefl.a;
 
+        float ao = (uEnableSSAO == 1) ? texture(ssaoTex, vUV).r : 1.0;
+
         vec3 L = normalize(uLightDir);
         vec3 V = normalize(uCameraPos - worldPos);
         vec3 H = normalize(L + V);
@@ -79,7 +82,7 @@ void main() {
         float spec = pow(max(dot(worldNormal, H), 0.0), specPow) * mix(0.25, 1.2, reflective);
         float shadow = calcShadow(worldPos, worldNormal);
 
-        vec3 ambient = vec3(0.22, 0.26, 0.34) * albedo;
+        vec3 ambient = vec3(0.22, 0.26, 0.34) * albedo * ao;
         vec3 direct = (albedo * diff + vec3(spec)) * uLightColor * (1.0 - shadow);
 
         if (reflective > 0.5) {
@@ -89,7 +92,6 @@ void main() {
 
         hdrColor = ambient + direct + albedo * emissive * 1.8;
 
-        // Seamless exponential-squared fog matching the horizon sky direction
         float dist = length(uCameraPos - worldPos);
         float fogFactor = 1.0 - exp(-pow(dist * 0.0195, 2.0));
         vec3 horizDir = (length(worldRayDir.xz) > 0.001)

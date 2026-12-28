@@ -2,15 +2,20 @@
 
 #include "world.h"
 #include <render/shader.h>
+#include <random>
 
 struct Renderer {
     int width = 1024, height = 768;
     const int SHADOW_SIZE = 2048;
 
-    GLuint shadowProg = 0, gbufferProg = 0, lightingProg = 0;
+    GLuint shadowProg = 0, gbufferProg = 0, ssaoProg = 0, ssaoBlurProg = 0, lightingProg = 0;
+
     GLuint shadowFBO = 0, shadowMap = 0;
     GLuint gBufferFBO = 0, gPosTex = 0, gNormTex = 0, gAlbedoTex = 0, gWorldTex = 0, gDepthRBO = 0;
+    GLuint ssaoFBO = 0, ssaoColorTex = 0, ssaoBlurFBO = 0, ssaoBlurTex = 0, noiseTex = 0;
+
     GLuint quadVAO = 0, quadVBO = 0;
+    std::vector<glm::vec3> ssaoKernel;
 
     void createQuad() {
         float q[] = {
@@ -39,6 +44,34 @@ struct Renderer {
         glBindVertexArray(0);
     }
 
+    void setupSSAOKernel() {
+        std::uniform_real_distribution<float> randF(0.0f, 1.0f);
+        std::default_random_engine gen(42);
+
+        // Bias samples closer to the origin with accelerating interpolation
+        ssaoKernel.clear();
+        for (int i = 0; i < 32; ++i) {
+            glm::vec3 s(randF(gen) * 2.0f - 1.0f, randF(gen) * 2.0f - 1.0f, randF(gen));
+            s = glm::normalize(s) * randF(gen);
+            float scale = float(i) / 32.0f;
+            scale = glm::mix(0.1f, 1.0f, scale * scale);
+            ssaoKernel.push_back(s * scale);
+        }
+
+        std::vector<glm::vec3> noise;
+        noise.reserve(16);
+        for (int i = 0; i < 16; ++i) {
+            noise.emplace_back(randF(gen) * 2.0f - 1.0f, randF(gen) * 2.0f - 1.0f, 0.0f);
+        }
+        glGenTextures(1, &noiseTex);
+        glBindTexture(GL_TEXTURE_2D, noiseTex);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB16F, 4, 4, 0, GL_RGB, GL_FLOAT, noise.data());
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+    }
+
     static GLuint makeColorTex(int w, int h, GLint internalFmt, GLenum fmt, GLenum type, GLint filter = GL_NEAREST) {
         GLuint t;
         glGenTextures(1, &t);
@@ -55,12 +88,15 @@ struct Renderer {
         width = w;
         height = h;
         createQuad();
+        setupSSAOKernel();
 
         shadowProg   = LoadShadersFromFile("../project/shader/shadow.vert",  "../project/shader/shadow.frag");
         gbufferProg  = LoadShadersFromFile("../project/shader/gbuffer.vert", "../project/shader/gbuffer.frag");
+        ssaoProg     = LoadShadersFromFile("../project/shader/quad.vert",    "../project/shader/ssao.frag");
+        ssaoBlurProg = LoadShadersFromFile("../project/shader/quad.vert",    "../project/shader/ssao_blur.frag");
         lightingProg = LoadShadersFromFile("../project/shader/quad.vert",    "../project/shader/lighting.frag");
 
-        // 1. Shadow Map FBO
+        // Shadow map FBO
         glGenFramebuffers(1, &shadowFBO);
         glGenTextures(1, &shadowMap);
         glBindTexture(GL_TEXTURE_2D, shadowMap);
@@ -76,7 +112,7 @@ struct Renderer {
         glDrawBuffer(GL_NONE);
         glReadBuffer(GL_NONE);
 
-        // 2. G-Buffer FBO
+        // G-Buffer FBO
         glGenFramebuffers(1, &gBufferFBO);
         glBindFramebuffer(GL_FRAMEBUFFER, gBufferFBO);
         gPosTex    = makeColorTex(width, height, GL_RGBA16F, GL_RGBA, GL_FLOAT);
@@ -94,6 +130,17 @@ struct Renderer {
         glBindRenderbuffer(GL_RENDERBUFFER, gDepthRBO);
         glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, width, height);
         glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, gDepthRBO);
+
+        // SSAO and blur FBOs
+        glGenFramebuffers(1, &ssaoFBO);
+        glBindFramebuffer(GL_FRAMEBUFFER, ssaoFBO);
+        ssaoColorTex = makeColorTex(width, height, GL_R16F, GL_RED, GL_FLOAT, GL_NEAREST);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, ssaoColorTex, 0);
+
+        glGenFramebuffers(1, &ssaoBlurFBO);
+        glBindFramebuffer(GL_FRAMEBUFFER, ssaoBlurFBO);
+        ssaoBlurTex = makeColorTex(width, height, GL_R16F, GL_RED, GL_FLOAT, GL_LINEAR);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, ssaoBlurTex, 0);
 
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
     }
@@ -155,7 +202,7 @@ struct Renderer {
                 const glm::vec3& lightDir, const glm::vec3& lightColor,
                 int fbWidth, int fbHeight) {
 
-        // Pass 1: Camera-Following Directional Shadow Map
+        // Camera-following directional shadow pass
         glm::vec3 snapCenter(std::floor(camPos.x), 0.0f, std::floor(camPos.z));
         glm::mat4 lightView = glm::lookAt(snapCenter + lightDir * 55.0f, snapCenter, glm::vec3(0, 1, 0));
         glm::mat4 lightProj = glm::ortho(-42.0f, 42.0f, -42.0f, 42.0f, 2.0f, 140.0f);
@@ -169,7 +216,7 @@ struct Renderer {
         glUniformMatrix4fv(glGetUniformLocation(shadowProg, "uLightSpaceMatrix"), 1, GL_FALSE, glm::value_ptr(lightSpace));
         drawWorldGeometry(world, shadowProg, true);
 
-        // Pass 2: G-Buffer
+        // G-Buffer geometry pass
         glBindFramebuffer(GL_FRAMEBUFFER, gBufferFBO);
         glViewport(0, 0, width, height);
         glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
@@ -179,8 +226,35 @@ struct Renderer {
         glUniformMatrix4fv(glGetUniformLocation(gbufferProg, "uProjection"), 1, GL_FALSE, glm::value_ptr(proj));
         drawWorldGeometry(world, gbufferProg, false);
 
-        // Pass 3: Deferred Lighting + Shadows
         glDisable(GL_DEPTH_TEST);
+
+        // SSAO hemisphere sampling and blur passes
+        glBindFramebuffer(GL_FRAMEBUFFER, ssaoFBO);
+        glViewport(0, 0, width, height);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glUseProgram(ssaoProg);
+        glUniform3fv(glGetUniformLocation(ssaoProg, "samples"), 32, glm::value_ptr(ssaoKernel[0]));
+        glUniformMatrix4fv(glGetUniformLocation(ssaoProg, "projection"), 1, GL_FALSE, glm::value_ptr(proj));
+        glUniform2f(glGetUniformLocation(ssaoProg, "noiseScale"), width / 4.0f, height / 4.0f);
+        glUniform1f(glGetUniformLocation(ssaoProg, "radius"), 1.6f);
+        glUniform1f(glGetUniformLocation(ssaoProg, "bias"), 0.04f);
+
+        glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, gPosTex);
+        glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, gNormTex);
+        glActiveTexture(GL_TEXTURE2); glBindTexture(GL_TEXTURE_2D, noiseTex);
+        glUniform1i(glGetUniformLocation(ssaoProg, "gPosition"), 0);
+        glUniform1i(glGetUniformLocation(ssaoProg, "gNormal"), 1);
+        glUniform1i(glGetUniformLocation(ssaoProg, "texNoise"), 2);
+        drawQuad();
+
+        glBindFramebuffer(GL_FRAMEBUFFER, ssaoBlurFBO);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glUseProgram(ssaoBlurProg);
+        glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, ssaoColorTex);
+        glUniform1i(glGetUniformLocation(ssaoBlurProg, "ssaoInput"), 0);
+        drawQuad();
+
+        // Deferred lighting pass
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
         glViewport(0, 0, fbWidth, fbHeight);
         glClear(GL_COLOR_BUFFER_BIT);
@@ -191,11 +265,13 @@ struct Renderer {
         glActiveTexture(GL_TEXTURE2); glBindTexture(GL_TEXTURE_2D, gAlbedoTex);
         glActiveTexture(GL_TEXTURE3); glBindTexture(GL_TEXTURE_2D, gWorldTex);
         glActiveTexture(GL_TEXTURE4); glBindTexture(GL_TEXTURE_2D, shadowMap);
+        glActiveTexture(GL_TEXTURE5); glBindTexture(GL_TEXTURE_2D, ssaoBlurTex);
         glUniform1i(glGetUniformLocation(lightingProg, "gPosition"), 0);
         glUniform1i(glGetUniformLocation(lightingProg, "gNormal"), 1);
         glUniform1i(glGetUniformLocation(lightingProg, "gAlbedoEmissive"), 2);
         glUniform1i(glGetUniformLocation(lightingProg, "gWorldPos"), 3);
         glUniform1i(glGetUniformLocation(lightingProg, "shadowMap"), 4);
+        glUniform1i(glGetUniformLocation(lightingProg, "ssaoTex"), 5);
 
         glm::mat4 invView = glm::inverse(view);
         glm::mat4 invProj = glm::inverse(proj);
@@ -205,6 +281,7 @@ struct Renderer {
         glUniform3fv(glGetUniformLocation(lightingProg, "uLightDir"), 1, glm::value_ptr(lightDir));
         glUniform3fv(glGetUniformLocation(lightingProg, "uLightColor"), 1, glm::value_ptr(lightColor));
         glUniform3fv(glGetUniformLocation(lightingProg, "uCameraPos"), 1, glm::value_ptr(camPos));
+        glUniform1i(glGetUniformLocation(lightingProg, "uEnableSSAO"), 1);
         drawQuad();
     }
 };
