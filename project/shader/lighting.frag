@@ -1,6 +1,8 @@
 #version 330 core
 
-out vec4 FragColor;
+layout(location = 0) out vec4 FragColor;
+layout(location = 1) out vec4 BrightColor;
+
 in vec2 vUV;
 
 uniform sampler2D gPosition;
@@ -17,6 +19,7 @@ uniform vec3 uLightDir;
 uniform vec3 uLightColor;
 uniform vec3 uCameraPos;
 uniform int uEnableSSAO;
+uniform float uBloomThreshold;
 
 vec3 evalSky(vec3 dir) {
     float t = clamp(dir.y, 0.0, 1.0);
@@ -101,7 +104,7 @@ void main() {
         hdrColor = mix(hdrColor, fogColor, clamp(fogFactor, 0.0, 1.0));
     }
 
-    vec3 mapped = vec3(1.0) - exp(-hdrColor * 1.15);
-    mapped = pow(clamp(mapped, 0.0, 1.0), vec3(1.0 / 2.2));
-    FragColor = vec4(mapped, 1.0);
+    FragColor = vec4(hdrColor, 1.0);
+    float brightness = dot(hdrColor, vec3(0.2126, 0.7152, 0.0722));
+    BrightColor = (brightness > uBloomThreshold) ? vec4(hdrColor, 1.0) : vec4(0.0, 0.0, 0.0, 1.0);
 }

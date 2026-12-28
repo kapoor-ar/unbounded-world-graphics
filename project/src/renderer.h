@@ -8,11 +8,14 @@ struct Renderer {
     int width = 1024, height = 768;
     const int SHADOW_SIZE = 2048;
 
-    GLuint shadowProg = 0, gbufferProg = 0, ssaoProg = 0, ssaoBlurProg = 0, lightingProg = 0;
+    GLuint shadowProg = 0, gbufferProg = 0, ssaoProg = 0, ssaoBlurProg = 0;
+    GLuint lightingProg = 0, blurProg = 0, compositeProg = 0;
 
     GLuint shadowFBO = 0, shadowMap = 0;
     GLuint gBufferFBO = 0, gPosTex = 0, gNormTex = 0, gAlbedoTex = 0, gWorldTex = 0, gDepthRBO = 0;
     GLuint ssaoFBO = 0, ssaoColorTex = 0, ssaoBlurFBO = 0, ssaoBlurTex = 0, noiseTex = 0;
+    GLuint hdrFBO = 0, hdrColorTex = 0, hdrBrightTex = 0;
+    GLuint pingpongFBO[2] = { 0, 0 }, pingpongTex[2] = { 0, 0 };
 
     GLuint quadVAO = 0, quadVBO = 0;
     std::vector<glm::vec3> ssaoKernel;
@@ -48,7 +51,6 @@ struct Renderer {
         std::uniform_real_distribution<float> randF(0.0f, 1.0f);
         std::default_random_engine gen(42);
 
-        // Bias samples closer to the origin with accelerating interpolation
         ssaoKernel.clear();
         for (int i = 0; i < 32; ++i) {
             glm::vec3 s(randF(gen) * 2.0f - 1.0f, randF(gen) * 2.0f - 1.0f, randF(gen));
@@ -90,11 +92,13 @@ struct Renderer {
         createQuad();
         setupSSAOKernel();
 
-        shadowProg   = LoadShadersFromFile("../project/shader/shadow.vert",  "../project/shader/shadow.frag");
-        gbufferProg  = LoadShadersFromFile("../project/shader/gbuffer.vert", "../project/shader/gbuffer.frag");
-        ssaoProg     = LoadShadersFromFile("../project/shader/quad.vert",    "../project/shader/ssao.frag");
-        ssaoBlurProg = LoadShadersFromFile("../project/shader/quad.vert",    "../project/shader/ssao_blur.frag");
-        lightingProg = LoadShadersFromFile("../project/shader/quad.vert",    "../project/shader/lighting.frag");
+        shadowProg    = LoadShadersFromFile("../project/shader/shadow.vert",  "../project/shader/shadow.frag");
+        gbufferProg   = LoadShadersFromFile("../project/shader/gbuffer.vert", "../project/shader/gbuffer.frag");
+        ssaoProg      = LoadShadersFromFile("../project/shader/quad.vert",    "../project/shader/ssao.frag");
+        ssaoBlurProg  = LoadShadersFromFile("../project/shader/quad.vert",    "../project/shader/ssao_blur.frag");
+        lightingProg  = LoadShadersFromFile("../project/shader/quad.vert",    "../project/shader/lighting.frag");
+        blurProg      = LoadShadersFromFile("../project/shader/quad.vert",    "../project/shader/blur.frag");
+        compositeProg = LoadShadersFromFile("../project/shader/quad.vert",    "../project/shader/composite.frag");
 
         // Shadow map FBO
         glGenFramebuffers(1, &shadowFBO);
@@ -141,6 +145,24 @@ struct Renderer {
         glBindFramebuffer(GL_FRAMEBUFFER, ssaoBlurFBO);
         ssaoBlurTex = makeColorTex(width, height, GL_R16F, GL_RED, GL_FLOAT, GL_LINEAR);
         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, ssaoBlurTex, 0);
+
+        // HDR lighting MRT FBO for bloom bright-pass extraction
+        glGenFramebuffers(1, &hdrFBO);
+        glBindFramebuffer(GL_FRAMEBUFFER, hdrFBO);
+        hdrColorTex  = makeColorTex(width, height, GL_RGBA16F, GL_RGBA, GL_FLOAT, GL_LINEAR);
+        hdrBrightTex = makeColorTex(width, height, GL_RGBA16F, GL_RGBA, GL_FLOAT, GL_LINEAR);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, hdrColorTex, 0);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_TEXTURE_2D, hdrBrightTex, 0);
+        GLuint hdrAtts[2] = { GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1 };
+        glDrawBuffers(2, hdrAtts);
+
+        // Half-resolution ping-pong FBOs for separable Gaussian blur
+        glGenFramebuffers(2, pingpongFBO);
+        for (int i = 0; i < 2; ++i) {
+            glBindFramebuffer(GL_FRAMEBUFFER, pingpongFBO[i]);
+            pingpongTex[i] = makeColorTex(width / 2, height / 2, GL_RGBA16F, GL_RGBA, GL_FLOAT, GL_LINEAR);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, pingpongTex[i], 0);
+        }
 
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
     }
@@ -254,9 +276,9 @@ struct Renderer {
         glUniform1i(glGetUniformLocation(ssaoBlurProg, "ssaoInput"), 0);
         drawQuad();
 
-        // Deferred lighting pass
-        glBindFramebuffer(GL_FRAMEBUFFER, 0);
-        glViewport(0, 0, fbWidth, fbHeight);
+        // Deferred HDR lighting and bright-pass extraction
+        glBindFramebuffer(GL_FRAMEBUFFER, hdrFBO);
+        glViewport(0, 0, width, height);
         glClear(GL_COLOR_BUFFER_BIT);
         glUseProgram(lightingProg);
 
@@ -282,6 +304,39 @@ struct Renderer {
         glUniform3fv(glGetUniformLocation(lightingProg, "uLightColor"), 1, glm::value_ptr(lightColor));
         glUniform3fv(glGetUniformLocation(lightingProg, "uCameraPos"), 1, glm::value_ptr(camPos));
         glUniform1i(glGetUniformLocation(lightingProg, "uEnableSSAO"), 1);
+        glUniform1f(glGetUniformLocation(lightingProg, "uBloomThreshold"), 1.05f);
+        drawQuad();
+
+        // Separable Gaussian blur across ping-pong targets
+        bool horizontal = true;
+        int lastWritten = 0;
+        glUseProgram(blurProg);
+        glViewport(0, 0, width / 2, height / 2);
+        for (int i = 0; i < 8; ++i) {
+            int writeIdx = horizontal ? 1 : 0;
+            glBindFramebuffer(GL_FRAMEBUFFER, pingpongFBO[writeIdx]);
+            glUniform1i(glGetUniformLocation(blurProg, "horizontal"), horizontal ? 1 : 0);
+            glActiveTexture(GL_TEXTURE0);
+            glBindTexture(GL_TEXTURE_2D, i == 0 ? hdrBrightTex : pingpongTex[lastWritten]);
+            glUniform1i(glGetUniformLocation(blurProg, "image"), 0);
+            drawQuad();
+            lastWritten = writeIdx;
+            horizontal = !horizontal;
+        }
+
+        // Composite bloom onto HDR buffer with exposure tone mapping
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glViewport(0, 0, fbWidth, fbHeight);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glUseProgram(compositeProg);
+
+        glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, hdrColorTex);
+        glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, pingpongTex[lastWritten]);
+        glUniform1i(glGetUniformLocation(compositeProg, "sceneTex"), 0);
+        glUniform1i(glGetUniformLocation(compositeProg, "bloomTex"), 1);
+        glUniform1i(glGetUniformLocation(compositeProg, "uEnableBloom"), 1);
+        glUniform1f(glGetUniformLocation(compositeProg, "uBloomStrength"), 0.55f);
+        glUniform1f(glGetUniformLocation(compositeProg, "uExposure"), 1.15f);
         drawQuad();
     }
 };
