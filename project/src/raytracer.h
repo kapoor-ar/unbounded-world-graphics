@@ -267,7 +267,7 @@ struct RayTracer {
                         RTPrimitive sp;
                         sp.type = RTPrimitive::SPHERE;
                         sp.center = jPos;
-                        sp.radius = 0.13f;
+                        sp.radius = 0.045f;
                         sp.color = glm::vec3(0.88f, 0.90f, 0.94f);
                         sp.reflective = 0.25f;
                         sp.bounds.bmin = sp.center - glm::vec3(sp.radius);
