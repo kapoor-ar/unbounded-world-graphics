@@ -8,6 +8,8 @@
 #include <cstdint>
 #include <limits>
 #include <cstring>
+#include <thread>
+#include <atomic>
 
 struct RTAABB {
     glm::vec3 bmin = glm::vec3(std::numeric_limits<float>::max());
@@ -65,9 +67,17 @@ struct RayHit {
 };
 
 struct RayTracer {
+    static constexpr float RT_PI = 3.14159265359f;
+
     int width = 400;
     int height = 300;
+    std::vector<float> accumBuffer;
     std::vector<float> colorBuffer;
+    int sampleCount = 0;
+    uint32_t frameCounter = 0;
+
+    glm::mat4 lastView = glm::mat4(0.0f);
+    glm::mat4 lastProj = glm::mat4(0.0f);
 
     std::vector<RTPrimitive> primitives;
     std::vector<BVHNode> bvhNodes;
@@ -75,7 +85,55 @@ struct RayTracer {
     void initialize(int w, int h) {
         width = w;
         height = h;
+        accumBuffer.assign(size_t(width) * size_t(height) * 3, 0.0f);
         colorBuffer.assign(size_t(width) * size_t(height) * 3, 0.0f);
+        sampleCount = 0;
+    }
+
+    void resetAccumulation() {
+        sampleCount = 0;
+        std::fill(accumBuffer.begin(), accumBuffer.end(), 0.0f);
+    }
+
+    static inline uint32_t pcgHash(uint32_t& state) {
+        state = state * 747796405u + 2891336453u;
+        uint32_t word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+        return (word >> 22u) ^ word;
+    }
+
+    static inline float rand01(uint32_t& state) {
+        return float(pcgHash(state) & 0x00FFFFFFu) / float(0x01000000u);
+    }
+
+    static inline void buildOrthonormalBasis(const glm::vec3& n, glm::vec3& t, glm::vec3& b) {
+        glm::vec3 up = (std::fabs(n.y) < 0.99f) ? glm::vec3(0.0f, 1.0f, 0.0f) : glm::vec3(1.0f, 0.0f, 0.0f);
+        t = glm::normalize(glm::cross(up, n));
+        b = glm::cross(n, t);
+    }
+
+    static inline glm::vec3 sampleCosineHemisphere(const glm::vec3& n, uint32_t& rng) {
+        float r1 = rand01(rng);
+        float r2 = rand01(rng);
+        float phi = 2.0f * RT_PI * r1;
+        float r = std::sqrt(r2);
+        float x = r * std::cos(phi);
+        float y = r * std::sin(phi);
+        float z = std::sqrt(std::max(0.0f, 1.0f - r2));
+
+        glm::vec3 t, b;
+        buildOrthonormalBasis(n, t, b);
+        return glm::normalize(t * x + b * y + n * z);
+    }
+
+    static inline glm::vec3 sampleConeDirection(const glm::vec3& axis, float tanHalfAngle, uint32_t& rng) {
+        float r1 = rand01(rng);
+        float r2 = rand01(rng);
+        float phi = 2.0f * RT_PI * r1;
+        float rad = tanHalfAngle * std::sqrt(r2);
+
+        glm::vec3 t, b;
+        buildOrthonormalBasis(axis, t, b);
+        return glm::normalize(axis + t * (rad * std::cos(phi)) + b * (rad * std::sin(phi)));
     }
 
     static glm::vec3 evalSky(const glm::vec3& dir, const glm::vec3& lightDir) {
@@ -197,7 +255,6 @@ struct RayTracer {
                 primitives.push_back(p);
             }
 
-            // Approximate nearby animated runners using joint spheres for reflections and shadows
             if (ch->hasRunner && world.bot.loaded && !world.bot.skinObjects.empty()) {
                 if (glm::length(ch->runnerOrigin - camPos) < 48.0f) {
                     glm::mat4 botModel = glm::translate(glm::mat4(1.0f), ch->runnerOrigin) *
@@ -362,14 +419,9 @@ struct RayTracer {
         return false;
     }
 
-    glm::vec3 traceRay(const glm::vec3& orig, const glm::vec3& dir,
-                       const glm::vec3& lightDir, const glm::vec3& lightColor,
-                       int depth) const {
-        RayHit hit;
-        if (!traceClosest(orig, dir, 0.002f, 180.0f, hit)) {
-            return evalSky(dir, lightDir);
-        }
-
+    glm::vec3 evaluateSurface(const RayHit& hit, const glm::vec3& dir,
+                              const glm::vec3& lightDir, const glm::vec3& lightColor,
+                              uint32_t& rng, bool doSoftShadow) const {
         const RTPrimitive& prim = primitives[hit.primIndex];
         glm::vec3 albedo = prim.color;
         float emissive = prim.emissive;
@@ -386,19 +438,74 @@ struct RayTracer {
         glm::vec3 V = -dir;
         glm::vec3 H = glm::normalize(L + V);
 
-        bool occluded = traceShadow(hit.pos + hit.normal * 0.015f, L, 0.002f, 120.0f);
+        // Area-light soft shadows jittered across a sun disk cone
+        float shadowVisibility = 1.0f;
         float diff = std::max(glm::dot(hit.normal, L), 0.0f);
+        if (diff > 0.0f) {
+            glm::vec3 shadowOrigin = hit.pos + hit.normal * 0.015f;
+            if (doSoftShadow) {
+                int shadowSamples = 2;
+                int unoccluded = 0;
+                for (int s = 0; s < shadowSamples; ++s) {
+                    glm::vec3 jitterL = sampleConeDirection(L, 0.055f, rng);
+                    if (!traceShadow(shadowOrigin, jitterL, 0.002f, 120.0f)) {
+                        unoccluded++;
+                    }
+                }
+                shadowVisibility = float(unoccluded) / float(shadowSamples);
+            } else {
+                shadowVisibility = traceShadow(shadowOrigin, L, 0.002f, 120.0f) ? 0.0f : 1.0f;
+            }
+        }
+
         float specPow = glm::mix(24.0f, 128.0f, prim.reflective);
         float spec = std::pow(std::max(glm::dot(hit.normal, H), 0.0f), specPow) * glm::mix(0.25f, 1.2f, prim.reflective);
 
-        glm::vec3 ambient = glm::vec3(0.22f, 0.26f, 0.34f) * albedo;
-        glm::vec3 direct = (albedo * diff + glm::vec3(spec)) * lightColor * (occluded ? 0.0f : 1.0f);
-        glm::vec3 color = ambient + direct + albedo * emissive * 1.8f;
+        glm::vec3 direct = (albedo * diff + glm::vec3(spec)) * lightColor * shadowVisibility;
+        glm::vec3 emitted = albedo * emissive * 1.8f;
+        return direct + emitted;
+    }
 
+    glm::vec3 traceRay(const glm::vec3& orig, const glm::vec3& dir,
+                       const glm::vec3& lightDir, const glm::vec3& lightColor,
+                       int depth, uint32_t& rng) const {
+        RayHit hit;
+        if (!traceClosest(orig, dir, 0.002f, 180.0f, hit)) {
+            return evalSky(dir, lightDir);
+        }
+
+        const RTPrimitive& prim = primitives[hit.primIndex];
+        glm::vec3 albedo = prim.color;
+        if (prim.textureType >= 0) {
+            glm::vec3 texRGB;
+            float unusedAlpha = 0.0f;
+            sampleProceduralTexture(prim.textureType, hit.uv, texRGB, unusedAlpha);
+            albedo *= texRGB;
+        }
+
+        glm::vec3 color = evaluateSurface(hit, dir, lightDir, lightColor, rng, depth == 0);
+
+        // One-bounce cosine-weighted diffuse GI for sky visibility and colored indirect bounce
+        if (depth == 0 && prim.reflective < 0.8f) {
+            glm::vec3 giDir = sampleCosineHemisphere(hit.normal, rng);
+            RayHit giHit;
+            glm::vec3 indirectRadiance;
+            if (traceClosest(hit.pos + hit.normal * 0.015f, giDir, 0.002f, 45.0f, giHit)) {
+                indirectRadiance = evaluateSurface(giHit, giDir, lightDir, lightColor, rng, false) * 0.85f;
+                indirectRadiance += glm::vec3(0.08f, 0.10f, 0.14f);
+            } else {
+                indirectRadiance = evalSky(giDir, lightDir) * 0.95f;
+            }
+            color += albedo * indirectRadiance * 0.72f;
+        } else {
+            color += glm::vec3(0.20f, 0.24f, 0.32f) * albedo;
+        }
+
+        // Recursive specular reflections on mirror and glossy surfaces
         if (prim.reflective > 0.1f && depth < 3) {
             glm::vec3 reflDir = glm::reflect(dir, hit.normal);
-            glm::vec3 reflCol = traceRay(hit.pos + hit.normal * 0.015f, reflDir, lightDir, lightColor, depth + 1);
-            float weight = (prim.reflective > 0.5f) ? 0.88f : (prim.reflective * 0.55f);
+            glm::vec3 reflCol = traceRay(hit.pos + hit.normal * 0.015f, reflDir, lightDir, lightColor, depth + 1, rng);
+            float weight = (prim.reflective > 0.5f) ? 0.90f : (prim.reflective * 0.50f);
             color = glm::mix(color, reflCol * albedo, weight);
         }
 
@@ -417,27 +524,85 @@ struct RayTracer {
 
     void render(const InfiniteWorld& world,
                 const glm::mat4& view, const glm::mat4& proj, const glm::vec3& camPos,
-                const glm::vec3& lightDir, const glm::vec3& lightColor) {
-        buildScene(world, camPos);
+                const glm::vec3& lightDir, const glm::vec3& lightColor,
+                bool allowAccumulation) {
+        bool cameraChanged = (std::memcmp(glm::value_ptr(view), glm::value_ptr(lastView), sizeof(glm::mat4)) != 0) ||
+                             (std::memcmp(glm::value_ptr(proj), glm::value_ptr(lastProj), sizeof(glm::mat4)) != 0);
+
+        if (!allowAccumulation || cameraChanged) {
+            resetAccumulation();
+            lastView = view;
+            lastProj = proj;
+        }
+
+        // Cap progressive accumulation once converged
+        if (allowAccumulation && sampleCount >= 64) {
+            return;
+        }
+
+        // Rebuild BVH when moving, animating, or starting a fresh accumulation
+        if (!allowAccumulation || sampleCount == 0) {
+            buildScene(world, camPos);
+        }
+
         glm::mat4 invView = glm::inverse(view);
         glm::mat4 invProj = glm::inverse(proj);
         glm::mat3 invViewRot = glm::mat3(invView);
 
-        for (int y = 0; y < height; ++y) {
-            for (int x = 0; x < width; ++x) {
-                float u = (float(x) + 0.5f) / float(width);
-                float v = (float(y) + 0.5f) / float(height);
-                glm::vec4 clipPos(u * 2.0f - 1.0f, v * 2.0f - 1.0f, 1.0f, 1.0f);
-                glm::vec4 viewRay = invProj * clipPos;
-                viewRay /= viewRay.w;
-                glm::vec3 rayDir = glm::normalize(invViewRot * glm::vec3(viewRay));
+        sampleCount++;
+        frameCounter++;
+        float invSamples = 1.0f / float(sampleCount);
 
-                glm::vec3 col = traceRay(camPos, rayDir, lightDir, lightColor, 0);
-                size_t idx = (size_t(y) * size_t(width) + size_t(x)) * 3;
-                colorBuffer[idx + 0] = col.r;
-                colorBuffer[idx + 1] = col.g;
-                colorBuffer[idx + 2] = col.b;
+        std::atomic<int> nextRow(0);
+        unsigned int numThreads = std::max(1u, std::thread::hardware_concurrency());
+        std::vector<std::thread> workers;
+        workers.reserve(numThreads);
+
+        auto workerFn = [&]() {
+            while (true) {
+                int yStart = nextRow.fetch_add(4);
+                if (yStart >= height) break;
+                int yEnd = std::min(yStart + 4, height);
+
+                for (int y = yStart; y < yEnd; ++y) {
+                    for (int x = 0; x < width; ++x) {
+                        uint32_t rng = uint32_t(x * 1973 + y * 9277 + frameCounter * 26699) | 1u;
+                        float jx = allowAccumulation ? rand01(rng) : 0.5f;
+                        float jy = allowAccumulation ? rand01(rng) : 0.5f;
+
+                        float u = (float(x) + jx) / float(width);
+                        float v = (float(y) + jy) / float(height);
+                        glm::vec4 clipPos(u * 2.0f - 1.0f, v * 2.0f - 1.0f, 1.0f, 1.0f);
+                        glm::vec4 viewRay = invProj * clipPos;
+                        viewRay /= viewRay.w;
+                        glm::vec3 rayDir = glm::normalize(invViewRot * glm::vec3(viewRay));
+
+                        glm::vec3 col = traceRay(camPos, rayDir, lightDir, lightColor, 0, rng);
+                        col = glm::min(col, glm::vec3(12.0f)); // Clamp extreme fireflies
+
+                        size_t idx = (size_t(y) * size_t(width) + size_t(x)) * 3;
+                        if (sampleCount == 1) {
+                            accumBuffer[idx + 0] = col.r;
+                            accumBuffer[idx + 1] = col.g;
+                            accumBuffer[idx + 2] = col.b;
+                        } else {
+                            accumBuffer[idx + 0] += col.r;
+                            accumBuffer[idx + 1] += col.g;
+                            accumBuffer[idx + 2] += col.b;
+                        }
+                        colorBuffer[idx + 0] = accumBuffer[idx + 0] * invSamples;
+                        colorBuffer[idx + 1] = accumBuffer[idx + 1] * invSamples;
+                        colorBuffer[idx + 2] = accumBuffer[idx + 2] * invSamples;
+                    }
+                }
             }
+        };
+
+        for (unsigned int t = 0; t < numThreads; ++t) {
+            workers.emplace_back(workerFn);
+        }
+        for (auto& w : workers) {
+            w.join();
         }
     }
 
