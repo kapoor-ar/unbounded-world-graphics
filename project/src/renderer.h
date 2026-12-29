@@ -6,6 +6,7 @@
 
 struct Renderer {
     int width = 1024, height = 768;
+    int rtWidth = 400, rtHeight = 300;
     const int SHADOW_SIZE = 2048;
 
     GLuint shadowProg = 0, gbufferProg = 0, ssaoProg = 0, ssaoBlurProg = 0;
@@ -16,6 +17,7 @@ struct Renderer {
     GLuint ssaoFBO = 0, ssaoColorTex = 0, ssaoBlurFBO = 0, ssaoBlurTex = 0, noiseTex = 0;
     GLuint hdrFBO = 0, hdrColorTex = 0, hdrBrightTex = 0;
     GLuint pingpongFBO[2] = { 0, 0 }, pingpongTex[2] = { 0, 0 };
+    GLuint rtTex = 0;
 
     GLuint quadVAO = 0, quadVBO = 0;
     std::vector<glm::vec3> ssaoKernel;
@@ -51,7 +53,6 @@ struct Renderer {
         std::uniform_real_distribution<float> randF(0.0f, 1.0f);
         std::default_random_engine gen(42);
 
-        // Bias samples closer to the origin with accelerating interpolation
         ssaoKernel.clear();
         for (int i = 0; i < 32; ++i) {
             glm::vec3 s(randF(gen) * 2.0f - 1.0f, randF(gen) * 2.0f - 1.0f, randF(gen));
@@ -87,9 +88,11 @@ struct Renderer {
         return t;
     }
 
-    void initialize(int w, int h) {
+    void initialize(int w, int h, int rtW, int rtH) {
         width = w;
         height = h;
+        rtWidth = rtW;
+        rtHeight = rtH;
         createQuad();
         setupSSAOKernel();
 
@@ -147,7 +150,7 @@ struct Renderer {
         ssaoBlurTex = makeColorTex(width, height, GL_R16F, GL_RED, GL_FLOAT, GL_LINEAR);
         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, ssaoBlurTex, 0);
 
-        // HDR lighting MRT FBO for bloom bright-pass extraction
+        // HDR lighting MRT FBO
         glGenFramebuffers(1, &hdrFBO);
         glBindFramebuffer(GL_FRAMEBUFFER, hdrFBO);
         hdrColorTex  = makeColorTex(width, height, GL_RGBA16F, GL_RGBA, GL_FLOAT, GL_LINEAR);
@@ -157,7 +160,7 @@ struct Renderer {
         GLuint hdrAtts[2] = { GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1 };
         glDrawBuffers(2, hdrAtts);
 
-        // Half-resolution ping-pong FBOs for separable Gaussian blur
+        // Half-resolution ping-pong FBOs for bloom blur
         glGenFramebuffers(2, pingpongFBO);
         for (int i = 0; i < 2; ++i) {
             glBindFramebuffer(GL_FRAMEBUFFER, pingpongFBO[i]);
@@ -165,7 +168,16 @@ struct Renderer {
             glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, pingpongTex[i], 0);
         }
 
+        // Texture receiving linear HDR output from the CPU ray tracer
+        rtTex = makeColorTex(rtWidth, rtHeight, GL_RGB16F, GL_RGB, GL_FLOAT, GL_LINEAR);
+
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    }
+
+    void uploadRayTracedImage(const float* rgbData) const {
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+        glBindTexture(GL_TEXTURE_2D, rtTex);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, rtWidth, rtHeight, GL_RGB, GL_FLOAT, rgbData);
     }
 
     void drawWorldGeometry(const InfiniteWorld& world, GLuint prog, bool isShadowPass) const {
@@ -224,6 +236,7 @@ struct Renderer {
                 const glm::mat4& view, const glm::mat4& proj, const glm::vec3& camPos,
                 const glm::vec3& lightDir, const glm::vec3& lightColor,
                 bool enableSSAO, bool enableBloom,
+                int rtMode, float rtBlend, float splitPos,
                 int fbWidth, int fbHeight) {
 
         // Camera-following directional shadow pass
@@ -330,7 +343,7 @@ struct Renderer {
             }
         }
 
-        // Composite bloom onto HDR buffer with exposure tone mapping
+        // Composite OpenGL HDR, ray-traced HDR, and bloom with exposure tone mapping
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
         glViewport(0, 0, fbWidth, fbHeight);
         glClear(GL_COLOR_BUFFER_BIT);
@@ -338,11 +351,18 @@ struct Renderer {
 
         glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, hdrColorTex);
         glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, pingpongTex[lastWritten]);
+        glActiveTexture(GL_TEXTURE2); glBindTexture(GL_TEXTURE_2D, rtTex);
+        glActiveTexture(GL_TEXTURE3); glBindTexture(GL_TEXTURE_2D, gWorldTex);
         glUniform1i(glGetUniformLocation(compositeProg, "sceneTex"), 0);
         glUniform1i(glGetUniformLocation(compositeProg, "bloomTex"), 1);
+        glUniform1i(glGetUniformLocation(compositeProg, "rtTex"), 2);
+        glUniform1i(glGetUniformLocation(compositeProg, "gWorldPos"), 3);
         glUniform1i(glGetUniformLocation(compositeProg, "uEnableBloom"), enableBloom ? 1 : 0);
         glUniform1f(glGetUniformLocation(compositeProg, "uBloomStrength"), 0.55f);
         glUniform1f(glGetUniformLocation(compositeProg, "uExposure"), 1.15f);
+        glUniform1i(glGetUniformLocation(compositeProg, "uRTMode"), rtMode);
+        glUniform1f(glGetUniformLocation(compositeProg, "uRTBlend"), rtBlend);
+        glUniform1f(glGetUniformLocation(compositeProg, "uSplitPos"), splitPos);
         drawQuad();
     }
 };
